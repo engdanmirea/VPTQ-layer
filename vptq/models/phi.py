@@ -214,6 +214,16 @@ def get_quantized_llama(model_name, seqlen, layer_state_dicts, layer_qlinear_arg
 
         for name, op in ops.items():
             # init qlinear
+            # Check if the name exists in layer_qlinear_args, otherwise try to find the correct key
+            if name in layer_qlinear_args[layer_idx]:
+                args = layer_qlinear_args[layer_idx][name]
+            else:
+                # Search for a matching suffix if exact match fails
+                args = next((v for k, v in layer_qlinear_args[layer_idx].items() if k.endswith(name)), None)
+
+            if args is None:
+                raise KeyError(f"Could not find quantization arguments for layer {name} in layer {layer_idx}")
+
             qlayer = VQuantLinear(
                 **layer_qlinear_args[layer_idx][name],
                 dtype=dtype,

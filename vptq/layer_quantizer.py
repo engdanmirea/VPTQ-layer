@@ -11,16 +11,21 @@ from vptq.layers.vqlinear import VQuantLinear
 from vptq.quantizer import NPVectorQuantizer
 from vptq.utils.hessian import load_hessian, load_inv_hessian
 from vptq.utils.layer_utils import find_layers, replace_layer
+from vptq.layers.model_base import set_op_by_name
 from vptq.vptq import VPTQ
 
 
-def layer_quantizer(args, quant_args, layer, layer_idx, logger, dev, dtype, name2hessian=None):
+def layer_quantizer(args, quant_args, layer, layer_idx, logger, dev, dtype, name2hessian=None, target_op_names=None):
 
     qlinear_args = {}
     operators = find_layers(layer)
-    opeartor_names = [list(operators.keys())]
+    operator_names = [list(operators.keys())]
+
+    if target_op_names is not None:
+        operator_names = [n for n in operator_names if n in target_op_names]
+
     # with torch.no_grad():
-    for names in opeartor_names:
+    for names in operator_names:
         # subset: (op name, op) pairs
         subset = {n: operators[n] for n in names}
         # 'self_attn.q_proj', 'self_attn.k_proj', 'self_attn.v_proj',
@@ -180,7 +185,8 @@ def layer_quantizer(args, quant_args, layer, layer_idx, logger, dev, dtype, name
             # replace layer with qlinear
             module_name = name.split('.')[-1]
 
-            replace_layer(layer, module_name, qlayer)
+            # replace_layer(layer, module_name, qlayer)
+            set_op_by_name(layer, name, qlayer)
 
             # del quantizer
             # del _vptq

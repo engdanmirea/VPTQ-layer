@@ -9,8 +9,23 @@ from typing import List, Tuple
 
 from sympy import centroid
 
-import cuml
-import cupy
+try:
+    import cuml
+    import cupy
+    _HAS_CUML = True
+except Exception:
+    cuml = None
+    cupy = None
+    _HAS_CUML = False
+
+try:
+    from sklearn.cluster import KMeans as _SkKMeans
+    _HAS_SKLEARN = True
+except Exception:
+    _SkKMeans = None
+    _HAS_SKLEARN = False
+
+
 import numpy as np
 import torch
 
@@ -252,6 +267,73 @@ class NPVectorQuantizer:
                              f'number of groups: {self.group_num}')
         return index_list
 
+    def _fit_kmeans(self, X_np: np.ndarray, sample_weight_np: np.ndarray | None, n_clusters: int):
+        """
+        Fit KMeans in a way that matches the repo's cuML configuration as closely as possible:
+          - init='random'
+          - n_init=1
+          - max_iter=self.iter
+          - tol=self.tol
+          - random_state=0 (repo currently hardcodes 0)
+        Returns: (centers_np, labels_np, n_iter, inertia)
+        """
+        # Ensure float32 like the cuML path expects (and your code uses)
+        if X_np.dtype != np.float32:
+            X_np = X_np.astype(np.float32, copy=False)
+
+        if sample_weight_np is not None:
+            sample_weight_np = np.asarray(sample_weight_np)
+            # sklearn is fine with float64 weights; float32 is OK too
+            if sample_weight_np.dtype not in (np.float32, np.float64):
+                sample_weight_np = sample_weight_np.astype(np.float64, copy=False)
+
+        # Prefer cuML if available and you actually have CUDA
+        if _HAS_CUML and torch.cuda.is_available():
+            _kmeans = cuml.cluster.KMeans(
+                n_clusters=n_clusters,
+                tol=self.tol,
+                init="random",
+                max_iter=self.iter,
+                random_state=0,
+                n_init=1,
+            )
+            # cuML accepts numpy; uses GPU
+            # IMPORTANT: only enter cupy device context if cupy is available
+            if sample_weight_np is None:
+                _kmeans.fit(X_np)
+            else:
+                _kmeans.fit(X_np, sample_weight=sample_weight_np)
+
+            centers = _kmeans.cluster_centers_
+            labels = _kmeans.labels_
+            n_iter = getattr(_kmeans, "n_iter_", None)
+            inertia = getattr(_kmeans, "inertia_", None)
+            return centers, labels, n_iter, inertia
+
+        # CPU fallback
+        if not _HAS_SKLEARN:
+            raise ModuleNotFoundError(
+                "scikit-learn is required for CPU KMeans fallback. Install with: pip install scikit-learn"
+            )
+
+        # sklearn KMeans: use lloyd to be closest to standard kmeans
+        # n_init=1 matches cuML call.
+        sk = _SkKMeans(
+            n_clusters=n_clusters,
+            init="random",
+            n_init=1,
+            max_iter=self.iter,
+            tol=self.tol,
+            random_state=0,
+            algorithm="lloyd",
+        )
+        sk.fit(X_np, sample_weight=sample_weight_np)
+        centers = sk.cluster_centers_
+        labels = sk.labels_
+        n_iter = getattr(sk, "n_iter_", None)
+        inertia = getattr(sk, "inertia_", None)
+        return centers, labels, n_iter, inertia
+
     # k-means and quantize
     def init_centroids_indices(self, data, weights=None):
         '''
@@ -286,24 +368,44 @@ class NPVectorQuantizer:
                 sub_vectors, padded_shape = self.reshaper[idx].matrix2vectors(train_data)
                 vector_weights, _ = self.reshaper[idx].matrix2vectors(train_weights)
 
-                # kmeans centroids from weight
-                _kmeans = cuml.cluster.KMeans(
-                    n_clusters=num_centroids, tol=self.tol, init='random', max_iter=self.iter, random_state=0, n_init=1
-                )
+                # # kmeans centroids from weight
+                # _kmeans = cuml.cluster.KMeans(
+                #     n_clusters=num_centroids, tol=self.tol, init='random', max_iter=self.iter, random_state=0, n_init=1
+                # )
+                #
+                # vector_weights = vector_weights.mean(dim=1) if vector_weights is not None else None
+                # # convert to numpy and float32 to avoid error
+                # sub_vectors = sub_vectors.to(torch.float32).cpu().numpy()
+                # with cupy.cuda.Device(vector_weights.device.index):
+                #     _kmeans.fit(sub_vectors, sample_weight=vector_weights)
+                #
+                # self.logger.info(f'cuml kmeans {_kmeans.n_iter_} iterations, error {_kmeans.inertia_}')
+                #
+                # _centroids = torch.from_numpy(_kmeans.cluster_centers_).to(device=data.device)
+                #
+                # self.centroids[idx] = _centroids
+                #
+                # quant_data = self.centroids[idx][_kmeans.labels_]
 
                 vector_weights = vector_weights.mean(dim=1) if vector_weights is not None else None
-                # convert to numpy and float32 to avoid error
-                sub_vectors = sub_vectors.to(torch.float32).cpu().numpy()
-                with cupy.cuda.Device(vector_weights.device.index):
-                    _kmeans.fit(sub_vectors, sample_weight=vector_weights)
 
-                self.logger.info(f'cuml kmeans {_kmeans.n_iter_} iterations, error {_kmeans.inertia_}')
+                # numpy inputs
+                X_np = sub_vectors.to(torch.float32).cpu().numpy()
+                w_np = None
+                if vector_weights is not None:
+                    # vector_weights is torch tensor; move to cpu numpy
+                    w_np = vector_weights.detach().to(torch.float32).cpu().numpy()
 
-                _centroids = torch.from_numpy(_kmeans.cluster_centers_).to(device=data.device)
-                
+                centers_np, labels_np, n_iter, inertia = self._fit_kmeans(X_np, w_np, num_centroids)
+
+                if n_iter is not None and inertia is not None:
+                    self.logger.info(f'kmeans {n_iter} iterations, error {inertia}')
+
+                _centroids = torch.from_numpy(centers_np).to(device=data.device)
                 self.centroids[idx] = _centroids
 
-                quant_data = self.centroids[idx][_kmeans.labels_]
+                labels_t = torch.from_numpy(np.asarray(labels_np, dtype=np.int64)).to(device=data.device)
+                quant_data = self.centroids[idx][labels_t]
 
                 self.logger.info(f'idx: {idx}, quant_data shape: {quant_data.shape}')
 
@@ -392,25 +494,44 @@ class NPVectorQuantizer:
                 vector_weights, _ = self.res_reshaper[idx].matrix2vectors(train_weights)
 
                 # kmean
-                _kmeans = cuml.cluster.KMeans(
-                    n_clusters=num_centroids, tol=self.tol, init='random', max_iter=self.iter, random_state=0, n_init=1
-                )
 
-                self.logger.info(f'kmeans_mode: {self.kmeans_mode}, cuml kmeans, {num_centroids} clusters')
-                
-                sub_vectors = sub_vectors.to(torch.float32).cpu().numpy()
-                with cupy.cuda.Device(vector_weights.device.index):
-                    _kmeans.fit(sub_vectors, sample_weight=vector_weights)
-                self.logger.info(f'cuml kmeans {_kmeans.n_iter_} iterations, error {_kmeans.inertia_}')
+                # _kmeans = cuml.cluster.KMeans(
+                #     n_clusters=num_centroids, tol=self.tol, init='random', max_iter=self.iter, random_state=0, n_init=1
+                # )
+                #
+                # self.logger.info(f'kmeans_mode: {self.kmeans_mode}, cuml kmeans, {num_centroids} clusters')
+                #
+                # sub_vectors = sub_vectors.to(torch.float32).cpu().numpy()
+                # with cupy.cuda.Device(vector_weights.device.index):
+                #     _kmeans.fit(sub_vectors, sample_weight=vector_weights)
+                # self.logger.info(f'cuml kmeans {_kmeans.n_iter_} iterations, error {_kmeans.inertia_}')
+                #
+                # self.res_centroids[idx] = torch.from_numpy(_kmeans.cluster_centers_).to(device=data.device)
+                # quant_data = self.res_centroids[idx][_kmeans.labels_]
+                #
+                # quant_data = self.res_reshaper[idx].remove_padding(quant_data.reshape(padded_shape))
+                #
+                # self.logger.info(f'idx: {idx}, res quant_data shape: {quant_data.shape}')
+                #
+                # quant_data.to(device=data.device)
 
-                self.res_centroids[idx] = torch.from_numpy(_kmeans.cluster_centers_).to(device=data.device)
-                quant_data = self.res_centroids[idx][_kmeans.labels_]
+                vector_weights = vector_weights.mean(dim=1) if vector_weights is not None else None
 
-                quant_data = self.res_reshaper[idx].remove_padding(quant_data.reshape(padded_shape))
+                X_np = sub_vectors.to(torch.float32).cpu().numpy()
+                w_np = None
+                if vector_weights is not None:
+                    w_np = vector_weights.detach().to(torch.float32).cpu().numpy()
 
-                self.logger.info(f'idx: {idx}, res quant_data shape: {quant_data.shape}')
+                centers_np, labels_np, n_iter, inertia = self._fit_kmeans(X_np, w_np, num_centroids)
 
-                quant_data.to(device=data.device)
+                if n_iter is not None and inertia is not None:
+                    self.logger.info(f'kmeans {n_iter} iterations, error {inertia}')
+
+                self.res_centroids[idx] = torch.from_numpy(centers_np).to(device=data.device)
+
+                labels_t = torch.from_numpy(np.asarray(labels_np, dtype=np.int64)).to(device=data.device)
+                quant_data = self.res_centroids[idx][labels_t]
+
                 quantized_data.append(quant_data)
 
         # self.logger.info(f'{self.layername} kmeans error: ', torch.sum((data.double() - quant_data.double())**2).item())

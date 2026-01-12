@@ -74,11 +74,13 @@ def quantize_executer(task_id, tasks, args, quant_args, input_queues, output_que
             logger,
             dev,
             dtype,
-            name2hessian=name2hessian
+            name2hessian=name2hessian,
+            target_op_names=None
         )
 
         # send quantized layer to output queue
         layer_state_dict = layer.cpu().state_dict()
+        print(layer_state_dict)
 
         # for 70b/405b models,
         # layer_state_dict is too large for CPU memory
@@ -90,12 +92,12 @@ def quantize_executer(task_id, tasks, args, quant_args, input_queues, output_que
 
             torch.save(layer_state_dict, f'{args.output_dir}/qlinear_layer_state_{layer_idx}.pt')
             torch.save(qlinear_args, f'{args.output_dir}/qlinear_args_{layer_idx}.pt')
+        # else:
+        if output_queues is None:
+            layer_state_dicts[layer_idx] = layer_state_dict
+            layer_qlinear_args[layer_idx] = qlinear_args
         else:
-            if output_queues is None:
-                layer_state_dicts[layer_idx] = layer_state_dict
-                layer_qlinear_args[layer_idx] = qlinear_args
-            else:
-                output_queues.put((task_id, layer_idx, layer_state_dict, qlinear_args))
+            output_queues.put((task_id, layer_idx, layer_state_dict, qlinear_args))
 
     # for single gpu quantization
     if output_queues is None:
